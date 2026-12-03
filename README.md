@@ -27,8 +27,8 @@ $\color{#FF6A1C}{\textsf{Metadata Decryptor}}$ is a Windows app that decrypts a 
 ## $\color{#FF6A1C}{\textsf{Getting started}}$
 
 1. Download `MetadataDecryptor.exe` from [Releases](https://github.com/stripesvr/il2cpp-metadata-decryptor/releases).
-2. Run it and drop an APK on the window.
-3. The result is saved to `Desktop\Decrypted Metadata\<apk name>\`.
+2. Run it and drop an APK on the window. App bundles (`.xapk`, `.apks`, `.apkm`) work too.
+3. The result is saved to `Desktop\Decrypted Metadata\<apk name>\`. Click the folder next to "Saves to" to pick another one; the app remembers it.
 
 | Option | Output | Needs |
 |--------|--------|-------|

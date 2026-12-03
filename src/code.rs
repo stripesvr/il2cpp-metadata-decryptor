@@ -69,6 +69,9 @@ pub fn work_root() -> Result<PathBuf, String> {
         if unsafe { GetDriveTypeW(wide(&root).as_ptr()) } != 3 {
             continue; // fixed disks only
         }
+        if !writable(&PathBuf::from(&root).join("MetadataDecryptorWork")) {
+            continue; // e.g. a data drive whose root only admins can write to
+        }
         let f = free_gb(&root);
         if best.as_ref().map(|b| f > b.0).unwrap_or(true) {
             best = Some((f, root));
@@ -78,6 +81,26 @@ pub fn work_root() -> Result<PathBuf, String> {
         Some((f, root)) if f >= 15.0 => Ok(PathBuf::from(root).join("MetadataDecryptorWork")),
         Some((f, _)) => Err(format!("Decompiling needs about 15 GB of free disk space; the roomiest drive has {f:.0} GB.")),
         None => Err("Couldn't find a drive to work on.".into()),
+    }
+}
+
+/// Can `dir` be created? Leaves nothing behind that wasn't there before.
+fn writable(dir: &Path) -> bool {
+    let existed = dir.exists();
+    let ok = std::fs::create_dir_all(dir).is_ok();
+    if ok && !existed {
+        let _ = std::fs::remove_dir(dir);
+    }
+    ok
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn work_root_is_writable() {
+        if let Ok(p) = super::work_root() {
+            assert!(super::writable(&p), "picked {} but can't create it", p.display());
+        }
     }
 }
 
