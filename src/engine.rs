@@ -18,6 +18,7 @@ pub type Prog<'a> = &'a dyn Fn(usize, f32, &str);
 
 const LIB_PATH: &str = "lib/arm64-v8a/libil2cpp.so";
 const META_PATH: &str = "assets/bin/Data/Managed/Metadata/global-metadata.dat";
+const GGM_PATH: &str = "assets/bin/Data/globalgamemanagers";
 const SANITY: u32 = 0xFAB1_1BAF;
 
 // --------------------------------------------------------- GillaMetaWrap ----
@@ -815,7 +816,7 @@ fn metadata_version(unity: Option<&str>, ntab: usize) -> i32 {
 }
 
 fn find_unity_version<R: std::io::Read + std::io::Seek>(z: &mut zip::ZipArchive<R>) -> Option<String> {
-    let d = read_entry(z, "assets/bin/Data/globalgamemanagers").ok()?;
+    let d = read_entry(z, GGM_PATH).ok()?;
     let head = &d[..d.len().min(4096)];
     let mut i = 0;
     while i + 6 < head.len() {
@@ -845,6 +846,42 @@ fn read_entry<R: std::io::Read + std::io::Seek>(z: &mut zip::ZipArchive<R>, name
     let mut v = Vec::with_capacity(f.size() as usize);
     f.read_to_end(&mut v).map_err(|e| format!("Couldn't read {name}: {e}"))?;
     Ok(v)
+}
+
+/// Everything `decrypt` and the C# stage read from an APK.
+fn wanted(n: &str) -> bool {
+    n == META_PATH || n == GGM_PATH || (n.starts_with("lib/arm64-v8a/") && n.ends_with(".so")) || (n.starts_with("classes") && n.ends_with(".dex"))
+}
+
+/// Merges the split APKs of a bundle (.xapk, .apks, .apkm) into one APK in `dir`, keeping only the entries this tool reads.
+pub fn unbundle(bundle: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let io = |e: std::io::Error| format!("Couldn't unpack the bundle: {e}");
+    let zerr = |e: zip::result::ZipError| format!("Couldn't read the bundle: {e}");
+    let file = std::fs::File::open(bundle).map_err(|e| format!("Couldn't open the file: {e}"))?;
+    let mut outer = zip::ZipArchive::new(file).map_err(|_| "That file isn't a valid app bundle.".to_string())?;
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let stem = bundle.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "apk".into());
+    let out = dir.join(format!("{stem}.apk"));
+    let mut w = zip::ZipWriter::new(std::fs::File::create(&out).map_err(io)?);
+    let tmp = dir.join("inner.apk");
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..outer.len() {
+        let mut e = outer.by_index(i).map_err(zerr)?;
+        if !e.name().to_ascii_lowercase().ends_with(".apk") { continue; }
+        // shortcut: each split is copied to disk to open it; read stored ones in place if huge bundles get slow.
+        std::io::copy(&mut e, &mut std::fs::File::create(&tmp).map_err(io)?).map_err(io)?;
+        let Ok(mut inner) = zip::ZipArchive::new(std::fs::File::open(&tmp).map_err(io)?) else { continue };
+        for j in 0..inner.len() {
+            let f = inner.by_index_raw(j).map_err(zerr)?;
+            let n = f.name().to_string();
+            if wanted(&n) && seen.insert(n) {
+                w.raw_copy_file(f).map_err(zerr)?;
+            }
+        }
+    }
+    w.finish().map_err(zerr)?;
+    let _ = std::fs::remove_file(&tmp);
+    Ok(out)
 }
 
 fn native_decrypt<R: std::io::Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, enc: &[u8], unity_version: Option<String>, prog: Prog) -> Result<Vec<u8>, String> {
@@ -1228,7 +1265,9 @@ pub fn decrypt(apk: &Path, out_root: &Path, prog: Prog) -> Result<PathBuf, Strin
     }
 
     let unity_version = find_unity_version(&mut zip);
-    let native = native_decrypt(&mut zip, &enc, unity_version, prog);
+    // The native path indexes the library unchecked; an odd one should still get the generic attacks below.
+    let native = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| native_decrypt(&mut zip, &enc, unity_version, prog)))
+        .unwrap_or_else(|_| Err("libil2cpp.so looks damaged or uses a layout this tool doesn't understand.".into()));
     let (out, how) = match native {
         Ok(o) => (o, "the game's own loader".to_string()),
         Err(e) => {
@@ -1247,7 +1286,7 @@ pub fn decrypt(apk: &Path, out_root: &Path, prog: Prog) -> Result<PathBuf, Strin
         }
     };
     let _ = how;
-    prog(6, 0.95, "Saving to the Desktop");
+    prog(6, 0.95, "Saving the result");
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("Couldn't create the folder: {e}"))?;
     std::fs::write(&out_file, &out).map_err(|e| format!("Couldn't save the file: {e}"))?;
     prog(6, 1.0, "Finished");
