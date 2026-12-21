@@ -38,6 +38,18 @@ pub enum Event {
     Failed(String),
 }
 
+/// File types the app opens: an APK, or a bundle of split APKs.
+pub const INPUTS: [&str; 4] = ["apk", "xapk", "apks", "apkm"];
+
+/// Deleted when the job ends, however it ends.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The steps shown while an APK is processed.
 pub fn steps(csharp: bool, code: bool) -> Vec<&'static str> {
     let mut v = vec![
@@ -47,18 +59,31 @@ pub fn steps(csharp: bool, code: bool) -> Vec<&'static str> {
         "Read its keys and layout",
         "Decrypt the tables",
         "Check the result",
-        "Save to the Desktop",
+        "Save the result",
     ];
     if csharp { v.push("Extract the C# declarations"); }
     if csharp && code { v.push("Decompile the game's code"); }
     v
 }
 
-/// Desktop\Decrypted Metadata
+/// The folder picked in the app, else Desktop\Decrypted Metadata.
 pub fn output_dir() -> PathBuf {
-    dirs::desktop_dir()
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Desktop"))
-        .join("Decrypted Metadata")
+    // A picked folder that's gone (e.g. an unplugged drive) falls back to the default.
+    std::fs::read_to_string(saved_output()).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_dir()).unwrap_or_else(|| {
+        dirs::desktop_dir()
+            .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Desktop"))
+            .join("Decrypted Metadata")
+    })
+}
+
+pub fn set_output_dir(dir: &Path) -> std::io::Result<()> {
+    let f = saved_output();
+    std::fs::create_dir_all(f.parent().unwrap())?;
+    std::fs::write(f, dir.to_string_lossy().as_bytes())
+}
+
+fn saved_output() -> PathBuf {
+    dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("MetadataDecryptor").join("output_dir.txt")
 }
 
 /// The whole job. `prog` receives (step index, overall fraction, text).
@@ -67,6 +92,23 @@ pub fn run(apk: &Path, opts: Options, prog: &dyn Fn(usize, f32, &str)) -> Result
 }
 
 pub fn run_to(apk: &Path, out_root: &Path, opts: Options, prog: &dyn Fn(usize, f32, &str)) -> Result<Outcome, String> {
+    // Damaged game files can make a parser panic; report it instead of leaving the UI waiting forever.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(apk, out_root, opts, prog))).unwrap_or_else(|p| {
+        let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+        Err(format!("This game's files look damaged or use a layout this tool doesn't understand. ({why})"))
+    })
+}
+
+fn job(apk: &Path, out_root: &Path, opts: Options, prog: &dyn Fn(usize, f32, &str)) -> Result<Outcome, String> {
+    let (tmp, merged);
+    let apk = if apk.extension().is_some_and(|e| !e.eq_ignore_ascii_case("apk")) {
+        tmp = TempDir(std::env::temp_dir().join("MetadataDecryptor-bundle"));
+        prog(0, 0.0, "Unpacking the bundle");
+        merged = engine::unbundle(apk, &tmp.0)?;
+        merged.as_path()
+    } else {
+        apk
+    };
     let code = opts.csharp && opts.code;
     // share of the bar: decrypting, the dumper, the decompile
     let (a, b) = if code { (0.03, 0.10) } else if opts.csharp { (0.30, 1.0) } else { (1.0, 1.0) };
