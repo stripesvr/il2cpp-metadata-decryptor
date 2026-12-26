@@ -36,9 +36,10 @@ const SANITY: u32 = 0xFAB1_1BAF;
 //                     aad = header[0..52] | u32le(i) | u32le(0); then a final auth-only tag.
 //
 // VM_SECRET is a constant baked into libgmw.so (produced by an obfuscated byte-code VM
-// with no runtime input), recovered once by emulating that code. It is the same for every
-// build that ships this libgmw.so. If a future build changes it, GMW1 decryption will fail
-// with a tag error and the constant must be recovered again.
+// with no runtime input), recovered by emulating that code. Each libgmw.so build ships its
+// own secret, so VM_SECRETS lists every one we've recovered and unwrap() tries them in turn;
+// the right one is the only one whose first chunk authenticates. A new build just adds a new
+// 32-byte entry (recover it by emulating the VM in that build's libgmw.so).
 pub mod gmw {
     use hmac::{Hmac, Mac};
     use sha2::{Digest, Sha256};
@@ -46,9 +47,17 @@ pub mod gmw {
     use std::io::{Read, Seek, SeekFrom};
 
     pub const MAGIC: &[u8; 4] = b"GMW1";
-    const VM_SECRET: [u8; 32] = [
-        0x1d, 0xc6, 0x04, 0x87, 0xe6, 0xb6, 0x15, 0x57, 0x9b, 0xe9, 0x6b, 0x52, 0xea, 0x3c, 0xd9, 0xfa,
-        0xc6, 0xa1, 0x65, 0xcf, 0x45, 0xd5, 0x18, 0xe9, 0xfb, 0xd4, 0x3e, 0x30, 0x91, 0xec, 0xf4, 0x45,
+    const VM_SECRETS: [[u8; 32]; 2] = [
+        // Gilla-495984-sealed era (first sealed builds)
+        [
+            0x1d, 0xc6, 0x04, 0x87, 0xe6, 0xb6, 0x15, 0x57, 0x9b, 0xe9, 0x6b, 0x52, 0xea, 0x3c, 0xd9, 0xfa,
+            0xc6, 0xa1, 0x65, 0xcf, 0x45, 0xd5, 0x18, 0xe9, 0xfb, 0xd4, 0x3e, 0x30, 0x91, 0xec, 0xf4, 0x45,
+        ],
+        // Gilla-515899-sealed era (libgmw.so changed the baked VM secret)
+        [
+            0xec, 0xfe, 0xfc, 0x35, 0xdf, 0x6d, 0xd3, 0x07, 0xfe, 0x34, 0x0f, 0x06, 0x3c, 0x7d, 0x6d, 0xb5,
+            0x8a, 0x31, 0xd5, 0x02, 0x08, 0x3d, 0x4c, 0xd0, 0x39, 0x68, 0x9a, 0xba, 0xce, 0xa2, 0x64, 0x4f,
+        ],
     ];
     const INFO_CERT: &[u8] = b"GillaMetaWrap cert-bind v1";
     const INFO_FILE: &[u8] = b"GillaMetaWrap v1";
@@ -185,16 +194,28 @@ pub mod gmw {
             h.update(cert);
             h.finalize()
         };
-        let keyctx = hkdf(&cert_hash, &VM_SECRET, INFO_CERT);
-        let session = hkdf(salt, &keyctx, INFO_FILE);
-        let g = Gmw1 { header, session };
-        let out = decrypt_chunks(enc, &g, csz, ptsize, nchunks)?;
-        Ok((out, g))
+        // Each libgmw.so build bakes its own VM secret. Try every one we've recovered;
+        // the correct build's secret is the only one whose chunks authenticate.
+        let mut last_err = String::new();
+        for secret in &VM_SECRETS {
+            let keyctx = hkdf(&cert_hash, secret, INFO_CERT);
+            let session = hkdf(salt, &keyctx, INFO_FILE);
+            let g = Gmw1 { header: header.clone(), session };
+            match decrypt_chunks(enc, &g, csz, ptsize, nchunks) {
+                Ok(out) => return Ok((out, g)),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
     }
 
     /// Decrypt and authenticate every chunk of a GMW1 file with an already-derived key.
     fn decrypt_chunks(enc: &[u8], g: &Gmw1, csz: usize, ptsize: usize, nchunks: usize) -> Result<Vec<u8>, String> {
         let cipher = ChaCha20Poly1305::new_from_slice(&g.session).map_err(|_| "bad key".to_string())?;
+        // The AAD is the file's own 52-byte header (which carries ptsize and the chunk count).
+        // Use the header on `enc`, not the one stored in `g`: after a re-wrap that changed the
+        // inner size those differ, and the chunks were sealed against the file's header.
+        let file_header = enc.get(..HEADER_LEN).ok_or("Truncated GMW1 header.")?;
         let mut out = Vec::with_capacity(ptsize);
         let mut off = HEADER_LEN;
         let mut done = 0usize;
@@ -204,7 +225,7 @@ pub mod gmw {
             let ct = enc.get(off..end).ok_or("GMW1 file is truncated.")?;
             let mut nonce = [0u8; 12];
             nonce[4..8].copy_from_slice(&(i as u32).to_le_bytes());
-            let mut aad = g.header.clone();
+            let mut aad = file_header.to_vec();
             aad.extend_from_slice(&(i as u32).to_le_bytes());
             aad.extend_from_slice(&0u32.to_le_bytes());
             let pt = cipher
